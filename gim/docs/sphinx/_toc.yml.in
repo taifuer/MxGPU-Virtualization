@@ -30,3 +30,8 @@ subtrees:
     entries:
     - file: userguides/Removing_MxGPU
       title: Removing MxGPU
+
+  - caption: Development
+    entries:
+    - file: development/migration-shmem
+      title: Shared migration buffers

@@ -15,6 +15,7 @@ gim-y += gim_shim/gim_baco_power_saving.o
 gim-y += gim_shim/gim_memory_sentinel.o
 gim-y += gim_shim/gim_iova_sys_mem.o
 gim-y += gim_shim/gim_mig.o
+gim-y += gim_shim/gim_mig_buffer.o
 gim-y += gim_shim/dcore_drv.o
 
 gim-y += gim_shim/sysfs/gim_sysfs_emit.o

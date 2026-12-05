@@ -59,3 +59,7 @@ Steps 3 and 4 apply to multi-partition and multi-GPU deployments. If you are ass
 :::
 
 ::::
+
+## Development
+
+- [Shared migration buffers](development/migration-shmem.md)

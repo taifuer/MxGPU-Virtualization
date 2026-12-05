@@ -615,6 +615,9 @@ static void gim_shutdown(struct pci_dev *pdev)
 		return;
 
 	data = &dev_data->init_data;
+#if defined(SUPPORT_LIVE_MIGRATION)
+	gim_mig_fini(pdev);
+#endif
 	/* Same teardown guard as gim_remove(): revoke event fds before teardown. */
 	smi_revoke_device_events(dev_data->adev);
 	amdgv_device_fini_ex(dev_data->adev, &data->fini_opt);

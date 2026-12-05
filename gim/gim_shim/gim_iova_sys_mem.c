@@ -235,7 +235,7 @@ static int gim_iova_mem_alloc_dma(struct gim_iova_mem_info *iova_info, uint64_t 
 	return 0;
 error_num:
 	dma_unmap_sg(&iova_info->pdev->dev, iova_info->sg,
-			iova_info->sg_cnt, DMA_BIDIRECTIONAL);
+			iova_info->nr_pages, DMA_BIDIRECTIONAL);
 error_map:
 	gim_iova_free_sg_pages(iova_info);
 	gim_put_error(AMDGV_LOG_DRIVER_ALLOC_IOVA_ALIGN_FAIL, 0);
@@ -245,7 +245,7 @@ error_map:
 static void gim_iova_mem_free_dma(struct gim_iova_mem_info *iova_info)
 {
 	dma_unmap_sg(&iova_info->pdev->dev, iova_info->sg,
-			iova_info->sg_cnt, DMA_BIDIRECTIONAL);
+			iova_info->nr_pages, DMA_BIDIRECTIONAL);
 	gim_iova_free_sg_pages(iova_info);
 }
 
@@ -327,4 +327,24 @@ uint64_t gim_iova_sg_dma_address(void *handle, uint32_t page)
 	}
 
 	return 0;
+}
+
+/* Shared ring spans can be CPU- and device-owned concurrently. */
+bool gim_iova_mem_cpu_coherent(void *handle)
+{
+	struct gim_iova_mem_info *info = handle;
+	struct scatterlist *sg;
+	int i;
+
+	if (!info || info->type != OSS_DMA_ALLOW_DMA_NOT_CONTIGUOUS)
+		return false;
+	for_each_sg(info->sg, sg, info->sg_cnt, i) {
+		size_t offset;
+
+		/* Check every mapped page, including mappings merged by the DMA layer. */
+		for (offset = 0; offset < sg_dma_len(sg); offset += PAGE_SIZE)
+			if (dma_need_sync(&info->pdev->dev, sg_dma_address(sg) + offset))
+				return false;
+	}
+	return true;
 }

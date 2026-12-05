@@ -9,8 +9,12 @@
 #if defined(SUPPORT_LIVE_MIGRATION)
 #include <linux/vfio.h>
 #include <linux/vfio_pci_core.h>
+#include <linux/kref.h>
+#include <linux/rwsem.h>
 
 #include "gim_vfio_pci.h"
+#include "gim_mig_buffer.h"
+#include "gim_mig_transfer.h"
 
 struct gim_mig_device;
 
@@ -54,8 +58,21 @@ struct gim_mig_msg_header {
 };
 
 struct gim_mig_file {
+	struct kref ref;
+	struct gim_mig_vf_ctx *vf_ctx;
+	struct gim_mig_buffer *buffer;
+	struct gim_mig_buffer *msg_buffer;
+	struct mutex producer_lock;
+	wait_queue_head_t io_wq;
+	struct gim_mig_stream stream;
+	struct gim_mig_shmem_span lease;
+	uint64_t generation, next_token;
+	atomic64_t pending_bytes;
+	unsigned int mode;
+	int error;
+	bool closing, save_final, producer_busy, shared_capable, buffer_exported, input_done;
 	struct file *filp; // data_fd used by Qemu to read/write data
-	struct mutex lock; // protect the read/write operations of the filp
+	struct mutex lock; // serialize payload operations, mode, stream accounting, and the lease
 	bool enabled;
 	uint64_t seq; // current sequence number of the data package/msg
 	bool is_target; // false: on source, true: on target
@@ -101,15 +118,13 @@ struct gim_mig_file {
 
 struct gim_mig_vf_ctx {
 	struct gim_mig_device *gdev;
+	unsigned int mig_flags;
 	enum vfio_device_mig_state curr_state; // current state of migration
-	/*
-	 * 1. hold the lock when accessing/changing the device state
-	 * 2. Due to the resource is allocated during the device state changing,
-	 *    the lock is also used to protect the resource allocation and deallocation
-	 * 3. the control of which data section(in msg) to copy is also protected by this lock
+	/* Serialize VF transitions and session attachment. The worker never takes this lock;
+	 * producer_lock protects frame production and the copy mask shared with it.
 	 */
 	struct mutex mig_state_lock;
-	struct gim_mig_file migf; // a structure on source/destination to manage data copy
+	struct gim_mig_file *migf; // current migration; remains attached while closing
 	uint64_t fb_size;// FB size
 	uint32_t fb_bitmap_bits; // number of bits for the VF FB
 	uint32_t fb_bitmap_size; // size of the VF FB bitmap
@@ -117,11 +132,18 @@ struct gim_mig_vf_ctx {
 	struct amdgv_migration_ctx ctx;
 	int vf_sched_state;
 	bool inited;
+	bool resetting;
+	bool suspended;
+	bool target_resume_pending;
 };
 
 struct gim_mig_device {
+	struct kref ref;
+	struct list_head node;
+	struct pci_dev *pdev;
+	struct rw_semaphore access;
+	bool dead;
 	struct gim_dev_data *pf_data;
-	unsigned int mig_flags;
 	struct gim_mig_vf_ctx vf_ctx[AMDGV_MAX_VF_NUM];
 	uint64_t fw_s_size;// size of fw static data
 	uint64_t fw_d_size;// size of fw dynamic data
@@ -139,7 +161,7 @@ struct gim_mig_device {
 #define GIM_MIG_VF_FB_BITMAP_BITS(vf_idx) \
 		(GIM_MIG_VF_FB_SIZE(vf_idx) / GIM_MIG_FB_PAGE_SIZE)
 #define GIM_MIG_VF_FB_BITMAP_SIZE(vf_idx) \
-		(roundup(GIM_MIG_VF_FB_BITMAP_BITS(vf_idx) >> 3, PAGE_SIZE))
+		(roundup(DIV_ROUND_UP(GIM_MIG_VF_FB_BITMAP_BITS(vf_idx), 8), PAGE_SIZE))
 /* Align the size of msg buffer to simplify the calculation when put it into ring buffer */
 #define  GIM_MIG_VF_MSG_BUF_SIZE(vf_idx) \
 		roundup(GIM_MIG_BITMAP_OFFSET + GIM_MIG_VF_FB_BITMAP_SIZE(vf_idx), \
@@ -148,5 +170,8 @@ struct gim_mig_device {
 int gim_mig_init(struct pci_dev *pdev);
 void gim_mig_fini(struct pci_dev *pdev);
 int gim_get_mig_info(struct device *dev, struct gim_mig_info *mig_info);
+void gim_mig_revoke(struct device *dev);
+void *gim_mig_reset_begin(struct device *dev, bool hot);
+void gim_mig_reset_end(void *guard, bool success);
 #endif
 #endif

@@ -150,6 +150,53 @@ static int amd_vfio_pci_open_device(struct vfio_device *vdev)
 	return 0;
 }
 
+static void amd_vfio_pci_revoke_migration(struct vfio_device *vdev)
+{
+	void (*revoke)(struct device *dev);
+
+	revoke = __symbol_get("gim_mig_revoke");
+	if (revoke) {
+		revoke(vdev->dev);
+		__symbol_put("gim_mig_revoke");
+	}
+}
+
+static void amd_vfio_pci_close_device(struct vfio_device *vdev)
+{
+	amd_vfio_pci_revoke_migration(vdev);
+	vfio_pci_core_close_device(vdev);
+}
+
+static long amd_vfio_pci_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned long arg)
+{
+	void *(*begin)(struct device *, bool);
+	void (*end)(void *, bool);
+	void *guard;
+	long ret;
+
+	if (cmd != VFIO_DEVICE_RESET && cmd != VFIO_DEVICE_PCI_HOT_RESET)
+		return vfio_pci_core_ioctl(vdev, cmd, arg);
+	begin = __symbol_get("gim_mig_reset_begin");
+	end = __symbol_get("gim_mig_reset_end");
+	if (!begin || !end) {
+		if (begin)
+			__symbol_put("gim_mig_reset_begin");
+		if (end)
+			__symbol_put("gim_mig_reset_end");
+		return vfio_pci_core_ioctl(vdev, cmd, arg);
+	}
+	guard = begin(vdev->dev, cmd == VFIO_DEVICE_PCI_HOT_RESET);
+	if (IS_ERR(guard)) {
+		ret = PTR_ERR(guard);
+	} else {
+		ret = vfio_pci_core_ioctl(vdev, cmd, arg);
+		end(guard, ret == 0);
+	}
+	__symbol_put("gim_mig_reset_end");
+	__symbol_put("gim_mig_reset_begin");
+	return ret;
+}
+
 static const struct pci_device_id amd_vfio_pci_table[] = { { 0x1002, 0x74B6, PCI_ANY_ID,
 							     PCI_ANY_ID, 0, 0, 11 },
 							    { 0x1002, 0x75B0, PCI_ANY_ID,
@@ -163,8 +210,8 @@ static const struct vfio_device_ops amd_vfio_pci_ops = {
 	.init = vfio_pci_core_init_dev,
 	.release = vfio_pci_core_release_dev,
 	.open_device = amd_vfio_pci_open_device,
-	.close_device = vfio_pci_core_close_device,
-	.ioctl = vfio_pci_core_ioctl,
+	.close_device = amd_vfio_pci_close_device,
+	.ioctl = amd_vfio_pci_ioctl,
 	.device_feature = vfio_pci_core_ioctl_feature,
 	.read = vfio_pci_core_read,
 	.write = vfio_pci_core_write,
@@ -205,6 +252,7 @@ static void amd_vfio_pci_remove(struct pci_dev *pdev)
 {
 	struct vfio_pci_core_device *core_dev = dev_get_drvdata(&pdev->dev);
 
+	amd_vfio_pci_revoke_migration(&core_dev->vdev);
 	vfio_pci_core_unregister_device(core_dev);
 	vfio_put_device(&core_dev->vdev);
 }

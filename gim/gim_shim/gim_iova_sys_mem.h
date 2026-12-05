@@ -13,4 +13,5 @@ int gim_iova_mem_allocate(struct pci_dev *pdev, uint64_t size, uint64_t align,
 			  struct oss_dma_mem_info *dma_info);
 void gim_iova_mem_free(void *handle);
 uint64_t gim_iova_sg_dma_address(void *handle, uint32_t page);
+bool gim_iova_mem_cpu_coherent(void *handle);
 #endif
