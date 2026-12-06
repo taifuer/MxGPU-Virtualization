@@ -17,10 +17,11 @@ family.
 
 The private interface is defined in `gim/inc/gim_mig_shmem.h`. Its ioctl type and
 signature are project-specific; they are not a Linux VFIO upstream ABI. Both
-repositories must use the same header. Version 1 supports the normal QEMU
-migration channel, one outstanding span per data fd, and whole-span completion.
-A transport failure cancels the complete session. Partial commits and multifd
-ownership are outside this version.
+repositories must use the same header. The original mode supports the normal
+QEMU migration channel with one outstanding span per data fd. The additive
+`CAP_MULTI` extension allows several spans for parallel transport channels.
+Both modes require whole-span completion. A transport failure cancels the
+complete session; partial commits remain unsupported.
 
 A migration data fd initially uses the existing read/write stream interface.
 Shared mode is selected before transferring payload:
@@ -32,12 +33,21 @@ Shared mode is selected before transferring payload:
    `PROT_READ`; the destination uses `PROT_READ | PROT_WRITE`.
 4. `SET_MODE(SHARED)` switches payload access to the span interface.
 
+For parallel transport, require `CAP_MULTI`, issue `QUERY_MULTI` with the current
+generation, and select `SET_MODE(SHARED_MULTI)` instead. `QUERY_MULTI` reports
+`max_leases`, currently 64. The original 48-byte `QUERY`, 40-byte span structures,
+and version number remain unchanged. Old clients can ignore the new capability
+and retain the original single-span behavior.
+
 The ring is 32 MiB. Each returned span is contiguous and at most 1 MiB. All
 control requests carry an exact `argsz`, zero input flags, and the current
 session generation. `GET_BUFFER` and `SET_MODE` also require zero reserved
 fields. The mapping must be established before switching modes. A successful
-switch is irreversible for that session; subsequent read/write calls return
-`EBUSY`. Without a successful switch, legacy read/write remains available.
+switch is irreversible for that session; switching between the two shared modes
+or calling read/write returns `EBUSY`. If multifd will be used after pre-copy,
+select `SHARED_MULTI` when the initial data fd is opened. It can also serve a
+sequential main-channel phase. Without a successful switch, legacy read/write
+remains available.
 
 ## Span protocol
 
@@ -50,9 +60,10 @@ An acquire request supplies the desired length and zero token/offset. On
 success, the driver returns a nonzero token, the generation, offset, and length.
 Completion must echo all four fields exactly with zero flags. A stale
 generation, wrong token, shifted offset, partial completion, duplicate
-completion, or second outstanding acquire is rejected without advancing the
-ring. The user may access only its outstanding span; a destination mapping must
-not be modified after `COMMIT` or outside the reserved span.
+completion is rejected without advancing the ring. A second outstanding acquire
+in `SHARED` returns `EBUSY`. In `SHARED_MULTI`, acquiring beyond the queue capacity
+returns `EAGAIN`. The user may access only its outstanding spans; a destination
+mapping must not be modified after `COMMIT` or outside a reserved span.
 
 `EAGAIN` means the worker must make progress. Poll the data fd and retry the
 same acquire operation. `ENOMSG` means the source pre-copy round is temporarily
@@ -66,6 +77,57 @@ a different completion mechanism. On the destination, QEMU fills the complete
 span before `COMMIT`. The driver drains WC stores before publishing the write
 cursor. The worker advances the read cursor only after synchronous GPU import
 has finished.
+
+## Parallel span ordering
+
+The multi-span interface keeps allocation in byte-stream order. A single
+userspace producer issues source `PEEK` or destination `RESERVE` in that order;
+transport workers may finish the acquired spans in any order. The kernel does
+not know a multifd packet's index. The receiver must admit packets in the
+existing per-device wire index order before assigning their spans.
+
+Each session has a bounded descriptor queue and a separate claim/reservation
+cursor. The original GPU producer and consumer cursors keep their existing
+meaning:
+
+| Direction | New cursor | Published cursor | Completion rule |
+| --- | --- | --- | --- |
+| Source | Next byte to claim with `PEEK` | `ring.rptr`, storage available for GPU reuse | Advance across the contiguous prefix of released spans |
+| Destination | Next byte to reserve for network input | `ring.wptr`, data visible to the GPU worker | Advance across the contiguous prefix of committed spans |
+
+A successful out-of-order completion transfers ownership back to the driver,
+but its descriptor and bytes remain pinned until all earlier spans finish. It
+cannot be completed twice or modified again. The parser processes only the
+completed prefix, preserving length fields split between channels or across a
+ring wrap. Target finalization rejects any remaining descriptor, including a
+completed suffix behind a missing prefix. Source final EOF and temporary
+pre-copy exhaustion also wait for the outstanding queue to drain.
+
+Each target `COMMIT` executes a WC write barrier before marking that entry done,
+even if an earlier span is missing. A later committing CPU cannot drain another
+CPU's pending WC stores. The thread filling a span must complete its memory
+writes before handing it to a different completion thread; normal multifd
+workers commit their own receive buffers.
+
+The ring remains 32 MiB and each span remains at most 1 MiB. A span never crosses
+the physical end of the ring. A packet may therefore require several spans, and
+a wire packet may exceed the ring's capacity. Receive it incrementally:
+reserve a span, read that span fully, commit it, and continue as credits return.
+Do not wait to reserve an entire large packet before allowing reads/commits.
+Admission of the next wire index waits until every reservation for the current
+packet has been established, so another packet cannot occupy its missing tail.
+Parallel payload completion can continue independently after admission.
+
+Readiness includes both descriptor capacity and bytes available at the new
+cursor. A full descriptor queue, fully claimed source data, or a fully reserved
+destination ring does not report readiness merely because a GPU cursor has not
+yet advanced. Closing or failing a session wakes all waiters; it cancels the
+whole queue without publishing holes. The existing buffer fd/VMA lifetime and
+DMA teardown rules apply to every outstanding span.
+
+The GPU copy worker remains serialized. This extension pipelines the network
+channels over the same GPU ring; it does not add simultaneous SDMA producers or
+change the migration byte stream.
 
 ## Memory and lifetime
 
@@ -188,7 +250,12 @@ It covers every split position of a frame, byte-at-a-time headers, 10,000 random
 fragmentation runs, multiple frames per call, wrap-around ring accounting,
 malformed and overflowing lengths, incomplete frames, stale generations, and
 mismatched/duplicate/partial lease completion. The sanitizer target uses ASan
-and UBSan. In environments running the process under ptrace, LeakSanitizer can
+and UBSan. `test-queue.c` exercises the production lease queue with all 120
+completion orders of a fragmented frame and 80 randomized source/destination
+ring simulations. Independent absolute byte counters check wrap-around and
+credit accounting; additional cases cover descriptor exhaustion, a completed
+suffix behind a hole, canceled generations, malformed deferred headers, and
+the single-span queue limit. In environments running the process under ptrace, LeakSanitizer can
 be disabled with `ASAN_OPTIONS=detect_leaks=0`; these tests allocate no heap
 objects.
 
@@ -203,6 +270,9 @@ using that VF. Substitute its PCI BDF:
 sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 target 100
 sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 source 100
 sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 target 100 reset
+sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 target 100 multi
+sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 source 100 multi
+sudo gim/tests/migration-shmem/build/hardware-abi 0000:41:00.1 target 100 multi reset
 ```
 
 The utility checks negotiation, mapping restrictions, permanent source read-only
@@ -212,6 +282,13 @@ survival after both fds close, old/new buffer isolation, repeated generations,
 and explicit VF reset revocation. Unsupported coherent DMA capability exits
 with status 77. A source VF with no initialized workload may produce final EOF
 without a payload; the utility accepts that existing skip behavior.
+
+The `multi` variant fills the descriptor queue with one-byte spans, completes
+the suffix in reverse order, and checks that acquisition and poll remain blocked
+behind the oldest lease. Completing that lease returns capacity. The test leaves
+a new lease outstanding for the close/reset checks. On the target it commits a
+valid but incomplete length prefix, less than one GPU page, then cancels before
+hardware import. The original invocation continues to test the single-span ABI.
 
 This utility does not validate guest execution or full VRAM restoration. The
 hardware acceptance run also needs the paired QEMU build and two compatible
@@ -230,6 +307,12 @@ hosts, with shared migration enabled at both ends:
   VMA. Run with KASAN, lockdep, DMA-API debugging, and kmemleak where available.
 - Check that an ordinary VF reset leaves another VF's migration intact and that
   a hot reset is rejected while any protected migration/state is present.
+- Exercise multifd with a slow first channel, later channels completing first,
+  a packet larger than the ring, a packet split at the ring end, descriptor
+  exhaustion, and connection failure while completed spans remain behind a
+  hole. Confirm that the migration SYNC boundary waits for all earlier source
+  completions and that the target never publishes bytes from a later wire index
+  ahead of an earlier packet.
 
 The implementation has software build/test results. Physical GPU migration,
 performance, fault-injection, AER, and removal acceptance results require the

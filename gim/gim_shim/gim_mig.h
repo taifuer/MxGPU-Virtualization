@@ -15,6 +15,7 @@
 #include "gim_vfio_pci.h"
 #include "gim_mig_buffer.h"
 #include "gim_mig_transfer.h"
+#include "gim_mig_queue.h"
 
 struct gim_mig_device;
 
@@ -65,14 +66,14 @@ struct gim_mig_file {
 	struct mutex producer_lock;
 	wait_queue_head_t io_wq;
 	struct gim_mig_stream stream;
-	struct gim_mig_shmem_span lease;
+	struct gim_mig_lease_queue leases;
 	uint64_t generation, next_token;
 	atomic64_t pending_bytes;
 	unsigned int mode;
 	int error;
 	bool closing, save_final, producer_busy, shared_capable, buffer_exported, input_done;
 	struct file *filp; // data_fd used by Qemu to read/write data
-	struct mutex lock; // serialize payload operations, mode, stream accounting, and the lease
+	struct mutex lock; // serialize payload operations, mode, stream accounting, and leases
 	bool enabled;
 	uint64_t seq; // current sequence number of the data package/msg
 	bool is_target; // false: on source, true: on target

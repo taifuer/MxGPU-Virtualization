@@ -167,28 +167,92 @@ static void source_transfer(int data, const struct gim_mig_shmem_info *info)
 	expect_errno(ioctl(data, GIM_MIG_SHMEM_RELEASE, &span), EINVAL, "reject duplicate release");
 }
 
+static void multi_transfer(int data, const struct gim_mig_shmem_info *info,
+		unsigned char *mapping, bool target, unsigned int limit)
+{
+	struct gim_mig_shmem_span *spans = calloc(limit, sizeof(*spans));
+	struct gim_mig_shmem_span next = {
+		.argsz = sizeof(next), .generation = info->generation, .length = 1,
+	};
+	struct pollfd pollfd = { .fd = data, .events = target ? POLLOUT : POLLIN };
+	unsigned long acquire = target ? GIM_MIG_SHMEM_RESERVE : GIM_MIG_SHMEM_PEEK;
+	unsigned long finish = target ? GIM_MIG_SHMEM_COMMIT : GIM_MIG_SHMEM_RELEASE;
+	unsigned int i;
+	__u64 length = info->size;
+
+	check(spans != NULL, "allocate lease descriptions");
+	for (i = 0; i < limit; i++) {
+		spans[i] = next;
+		while (ioctl(data, acquire, &spans[i])) {
+			check(errno == EAGAIN, "multi acquire status");
+			check(poll(&pollfd, 1, 10000) == 1 && (pollfd.revents & pollfd.events),
+				"multi acquire readiness");
+		}
+		if (spans[i].flags & GIM_MIG_SHMEM_SPAN_EOF) {
+			check(!target && !i && !spans[i].token && !spans[i].offset && !spans[i].length,
+				"EOF excludes outstanding leases");
+			free(spans);
+			return;
+		}
+		check(spans[i].length == 1 && spans[i].token && spans[i].offset == i,
+			"ordered multi allocation");
+	}
+	if (target) {
+		/* A valid length prefix, smaller than a GPU page: cancel before import. */
+		memset(mapping, 0, limit);
+		memcpy(mapping + 8, &length, sizeof(length));
+	}
+	for (i = limit - 1; i > 0; i--) {
+		check(ioctl(data, finish, &spans[i]) == 0, "out-of-order completion");
+		expect_errno(ioctl(data, finish, &spans[i]), EINVAL, "reject pinned duplicate completion");
+	}
+	expect_errno(ioctl(data, acquire, &next), EAGAIN, "completed suffix retains queue capacity");
+	check(poll(&pollfd, 1, 0) == 0, "head hole suppresses readiness");
+	check(ioctl(data, finish, &spans[0]) == 0, "complete and publish contiguous prefix");
+	expect_errno(ioctl(data, finish, &spans[0]), EINVAL, "reject retired duplicate completion");
+	while (ioctl(data, acquire, &next)) {
+		check(errno == EAGAIN, "acquire after prefix retirement");
+		check(poll(&pollfd, 1, 10000) == 1 && (pollfd.revents & pollfd.events),
+			"capacity returns after prefix retirement");
+	}
+	check(next.token && next.length == 1 && next.offset == limit, "next stream span");
+	/* Leave the last lease outstanding for the caller's close/reset cancellation test. */
+	free(spans);
+}
+
 int main(int argc, char **argv)
 {
 	int container = -1, group = -1, device, iteration, count = 3;
-	bool target, reset;
+	bool target, reset = false, multi_mode = false;
 	uint64_t previous_generation = 0;
 	unsigned char *previous = NULL;
 	size_t previous_size = 0;
 
-	if (argc < 3 || argc > 5 || (strcmp(argv[2], "source") && strcmp(argv[2], "target"))) {
-		fprintf(stderr, "Usage: %s PCI-BDF source|target [iterations] [reset]\n", argv[0]);
+	if (argc < 3 || argc > 6 || (strcmp(argv[2], "source") && strcmp(argv[2], "target"))) {
+		fprintf(stderr, "Usage: %s PCI-BDF source|target [iterations] [multi] [reset]\n", argv[0]);
 		return EXIT_FAILURE;
 	}
 	target = !strcmp(argv[2], "target");
 	if (argc > 3)
 		count = atoi(argv[3]);
 	check(count > 0 && count <= 10000, "iteration count");
-	reset = argc > 4 && !strcmp(argv[4], "reset");
+	for (iteration = 4; iteration < argc; iteration++) {
+		if (!strcmp(argv[iteration], "reset"))
+			reset = true;
+		else if (!strcmp(argv[iteration], "multi"))
+			multi_mode = true;
+		else
+			check(false, "unknown test option");
+	}
 	device = open_device(argv[1], &container, &group);
 	for (iteration = 0; iteration < count; iteration++) {
 		struct gim_mig_shmem_info info = { .argsz = sizeof(info) };
+		struct gim_mig_shmem_multi_info multi = { .argsz = sizeof(multi) };
 		struct gim_mig_shmem_buffer buffer = { .argsz = sizeof(buffer), .fd = -1 };
-		struct gim_mig_shmem_mode mode = { .argsz = sizeof(mode), .mode = GIM_MIG_SHMEM_MODE_SHARED };
+		struct gim_mig_shmem_mode mode = {
+			.argsz = sizeof(mode), .mode = multi_mode ?
+				GIM_MIG_SHMEM_MODE_SHARED_MULTI : GIM_MIG_SHMEM_MODE_SHARED,
+		};
 		unsigned char *mapping, byte = 0;
 		int data;
 
@@ -208,6 +272,14 @@ int main(int argc, char **argv)
 			return 77;
 		}
 		check(info.generation && info.generation != previous_generation, "fresh session generation");
+		if (multi_mode) {
+			check(info.features & GIM_MIG_SHMEM_CAP_MULTI, "multi capability");
+			multi.generation = info.generation;
+			check(ioctl(data, GIM_MIG_SHMEM_QUERY_MULTI, &multi) == 0, "query multi limits");
+			check(multi.argsz == sizeof(multi) && !multi.flags && !multi.reserved &&
+			      multi.generation == info.generation && multi.max_leases >= 16 &&
+			      multi.max_leases < (unsigned int)sysconf(_SC_PAGESIZE), "multi limits");
+		}
 		mode.generation = buffer.generation = info.generation;
 		expect_errno(ioctl(data, GIM_MIG_SHMEM_SET_MODE, &mode), EOPNOTSUPP, "export before mode switch");
 		check(ioctl(data, GIM_MIG_SHMEM_GET_BUFFER, &buffer) == 0, "get buffer fd");
@@ -229,11 +301,15 @@ int main(int argc, char **argv)
 		expect_errno(ioctl(data, GIM_MIG_SHMEM_SET_MODE, &mode), EBUSY, "shared mode is irreversible");
 		if (target) {
 			expect_errno(write(data, &byte, 1), EBUSY, "reject legacy write after shared mode");
-			target_transfer(data, &info, mapping);
+			if (!multi_mode)
+				target_transfer(data, &info, mapping);
 		} else {
 			expect_errno(read(data, &byte, 1), EBUSY, "reject legacy read after shared mode");
-			source_transfer(data, &info);
+			if (!multi_mode)
+				source_transfer(data, &info);
 		}
+		if (multi_mode)
+			multi_transfer(data, &info, mapping, target, multi.max_leases);
 		if (reset) {
 			struct pollfd pollfd = { .fd = data, .events = POLLIN | POLLOUT };
 
@@ -254,7 +330,7 @@ int main(int argc, char **argv)
 	close(device);
 	close(group);
 	close(container);
-	printf("PASS: %d %s ABI lifecycle iterations%s\n", count, target ? "target" : "source",
-	       reset ? " with VF reset" : "");
+	printf("PASS: %d %s %s ABI lifecycle iterations%s\n", count, target ? "target" : "source",
+	       multi_mode ? "multi" : "single", reset ? " with VF reset" : "");
 	return 0;
 }

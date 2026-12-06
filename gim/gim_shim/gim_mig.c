@@ -613,15 +613,18 @@ static size_t gim_mig_available(struct gim_mig_file *migf, size_t *offset)
 {
 	size_t read = smp_load_acquire(&migf->ring.rptr);
 	size_t write = smp_load_acquire(&migf->ring.wptr);
+	bool shared = READ_ONCE(migf->mode) != GIM_MIG_SHMEM_MODE_STREAM;
 	size_t n;
 
+	if (shared && READ_ONCE(migf->leases.count) == READ_ONCE(migf->leases.limit))
+		return 0;
 	if (migf->is_target) {
-		*offset = write;
-		n = gim_mig_ring_writable(read, write, migf->ring.size,
+		*offset = shared ? READ_ONCE(migf->leases.cursor) : write;
+		n = gim_mig_ring_writable(read, *offset, migf->ring.size,
 					  migf->vf_ctx->gdev->fb_page_size);
 	} else {
-		*offset = read;
-		n = gim_mig_ring_readable(read, write, migf->ring.size);
+		*offset = shared ? READ_ONCE(migf->leases.cursor) : read;
+		n = gim_mig_ring_readable(*offset, write, migf->ring.size);
 	}
 	return min(n, migf->ring.size - *offset);
 }
@@ -631,7 +634,7 @@ static int gim_mig_empty_status(struct gim_mig_file *migf)
 {
 	int ret;
 
-	if (migf->is_target)
+	if (migf->is_target || migf->leases.count)
 		return -EAGAIN;
 	/* Mask consumption and pending-byte publication form one producer transaction. */
 	if (!mutex_trylock(&migf->producer_lock))
@@ -657,16 +660,24 @@ static bool gim_mig_io_ready(struct gim_mig_file *migf)
 		return true;
 	if (gim_mig_available(migf, &offset))
 		return true;
-	return !migf->is_target && !READ_ONCE(migf->producer_busy) &&
+	return !migf->is_target && !READ_ONCE(migf->leases.count) &&
+		!READ_ONCE(migf->producer_busy) &&
 		!READ_ONCE(migf->next_copy_mask) && !atomic64_read(&migf->pending_bytes);
 }
 
 static int gim_mig_account(struct gim_mig_file *migf, size_t offset, size_t len)
 {
 	struct gim_mig_vf_ctx *vf_ctx = migf->vf_ctx;
+	size_t cursor = migf->is_target ? READ_ONCE(migf->ring.wptr) :
+		READ_ONCE(migf->ring.rptr);
 	int ret;
 
 	BUILD_BUG_ON(offsetof(struct gim_mig_msg_header, length) != 8);
+	if (WARN_ON_ONCE(offset != cursor || offset >= migf->ring.size ||
+			 len > migf->ring.size - offset)) {
+		gim_mig_fail(migf, -EIO);
+		return -EIO;
+	}
 	ret = gim_mig_stream_feed(&migf->stream, migf->ring.va_ptr + offset, len,
 				 migf->msg.size, migf->msg.size + vf_ctx->fb_size,
 				 vf_ctx->gdev->fb_page_size);
@@ -685,6 +696,29 @@ static int gim_mig_account(struct gim_mig_file *migf, size_t offset, size_t len)
 		smp_store_release(&migf->ring.rptr, (offset + len) & migf->ring.buf_mask);
 	}
 	wake_up_all(&migf->ring.copy_thread_wq);
+	wake_up_all(&migf->io_wq);
+	return 0;
+}
+
+static int gim_mig_complete_lease(struct gim_mig_file *migf,
+		const struct gim_mig_shmem_span *span)
+{
+	struct gim_mig_lease *entry;
+	int ret;
+
+	/* Every committing channel drains its own WC writes, even behind a hole. */
+	if (migf->is_target)
+		wmb();
+	ret = gim_mig_queue_complete(&migf->leases, span);
+	if (ret)
+		return ret;
+	while ((entry = gim_mig_queue_ready(&migf->leases))) {
+		ret = gim_mig_account(migf, entry->span.offset, entry->span.length);
+		if (ret)
+			return ret;
+		gim_mig_queue_pop(&migf->leases);
+	}
+	/* Queue capacity and final EOF can change after the last account wakeup. */
 	wake_up_all(&migf->io_wq);
 	return 0;
 }
@@ -814,6 +848,7 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 				 unsigned long arg)
 {
 	struct gim_mig_shmem_info info;
+	struct gim_mig_shmem_multi_info multi;
 	struct gim_mig_shmem_buffer buffer;
 	struct gim_mig_shmem_mode mode;
 	struct gim_mig_shmem_span span;
@@ -831,12 +866,23 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 		info.version = GIM_MIG_SHMEM_VERSION;
 		info.signature = GIM_MIG_SHMEM_SIGNATURE;
 		info.flags = migf->is_target ? GIM_MIG_SHMEM_TARGET : GIM_MIG_SHMEM_SOURCE;
-		info.features = migf->shared_capable ? GIM_MIG_SHMEM_CAP_SHARED : 0;
+		info.features = migf->shared_capable ?
+			GIM_MIG_SHMEM_CAP_SHARED | GIM_MIG_SHMEM_CAP_MULTI : 0;
 		info.size = migf->ring.size;
 		info.max_transfer = min_t(size_t, SZ_1M,
 			migf->ring.size - migf->vf_ctx->gdev->fb_page_size);
 		info.generation = migf->generation;
 		return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
+	case GIM_MIG_SHMEM_QUERY_MULTI:
+		ret = gim_mig_copy_arg(&multi, arg, sizeof(multi));
+		if (ret)
+			return ret;
+		if (multi.generation != migf->generation || multi.reserved)
+			return -EINVAL;
+		if (!migf->shared_capable)
+			return -EOPNOTSUPP;
+		multi.max_leases = GIM_MIG_MAX_LEASES;
+		return copy_to_user((void __user *)arg, &multi, sizeof(multi)) ? -EFAULT : 0;
 	case GIM_MIG_SHMEM_GET_BUFFER:
 		ret = gim_mig_copy_arg(&buffer, arg, sizeof(buffer));
 		if (ret)
@@ -867,15 +913,18 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 		if (ret)
 			return ret;
 		if (mode.generation != migf->generation || mode.reserved ||
-		    mode.mode > GIM_MIG_SHMEM_MODE_SHARED)
+		    mode.mode > GIM_MIG_SHMEM_MODE_SHARED_MULTI)
 			return -EINVAL;
 		if (mode.mode == migf->mode)
 			return 0;
-		if (migf->stream.bytes || migf->lease.token ||
-		    migf->mode == GIM_MIG_SHMEM_MODE_SHARED)
+		if (migf->stream.bytes || migf->leases.count ||
+		    migf->mode != GIM_MIG_SHMEM_MODE_STREAM)
 			return -EBUSY;
 		if (!migf->shared_capable || !migf->buffer_exported)
 			return -EOPNOTSUPP;
+		gim_mig_queue_init(&migf->leases,
+			mode.mode == GIM_MIG_SHMEM_MODE_SHARED_MULTI ? GIM_MIG_MAX_LEASES : 1,
+			migf->is_target ? migf->ring.wptr : migf->ring.rptr);
 		migf->mode = mode.mode;
 		return 0;
 	case GIM_MIG_SHMEM_PEEK:
@@ -885,7 +934,8 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 		ret = gim_mig_copy_arg(&span, arg, sizeof(span));
 		if (ret)
 			return ret;
-		if (migf->mode != GIM_MIG_SHMEM_MODE_SHARED)
+		if (migf->mode != GIM_MIG_SHMEM_MODE_SHARED &&
+		    migf->mode != GIM_MIG_SHMEM_MODE_SHARED_MULTI)
 			return -EINVAL;
 		if (span.generation != migf->generation)
 			return -ESTALE;
@@ -893,17 +943,12 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 		    migf->is_target)
 			return -EINVAL;
 		if (cmd == GIM_MIG_SHMEM_RELEASE || cmd == GIM_MIG_SHMEM_COMMIT) {
-			if (!gim_mig_span_matches(&migf->lease, &span))
-				return -EINVAL;
-			ret = gim_mig_account(migf, span.offset, span.length);
-			if (!ret)
-				memset(&migf->lease, 0, sizeof(migf->lease));
-			return ret;
+			return gim_mig_complete_lease(migf, &span);
 		}
 		if (!span.length || span.token || span.offset)
 			return -EINVAL;
-		if (migf->lease.token)
-			return -EBUSY;
+		if (migf->leases.count == migf->leases.limit)
+			return migf->mode == GIM_MIG_SHMEM_MODE_SHARED ? -EBUSY : -EAGAIN;
 		n = min_t(uint64_t, span.length, SZ_1M);
 		n = min(n, gim_mig_available(migf, &offset));
 		if (!n) {
@@ -923,7 +968,11 @@ static long gim_mig_shared_ioctl(struct gim_mig_file *migf, unsigned int cmd,
 			dma_rmb();
 		if (copy_to_user((void __user *)arg, &span, sizeof(span)))
 			return -EFAULT;
-		migf->lease = span;
+		ret = gim_mig_queue_append(&migf->leases, &span, migf->ring.size);
+		if (WARN_ON_ONCE(ret)) {
+			gim_mig_fail(migf, -EIO);
+			return -EIO;
+		}
 		return 0;
 	default:
 		return -ENOTTY;
@@ -956,7 +1005,7 @@ static __poll_t gim_migf_poll(struct file *file, poll_table *wait)
 		mask = EPOLLERR | EPOLLHUP;
 	else if (READ_ONCE(migf->error))
 		mask = EPOLLERR;
-	else if (!migf->lease.token && gim_mig_io_ready(migf))
+	else if (gim_mig_io_ready(migf))
 		mask = migf->is_target ? EPOLLOUT | EPOLLWRNORM : EPOLLIN | EPOLLRDNORM;
 	mutex_unlock(&migf->lock);
 	return mask;
@@ -1393,6 +1442,7 @@ static int gim_mig_setup_copy(struct gim_mig_vf_ctx *vf_ctx, bool is_target, boo
 	init_waitqueue_head(&migf->io_wq);
 	init_waitqueue_head(&migf->ring.copy_thread_wq);
 	atomic64_set(&migf->pending_bytes, 0);
+	gim_mig_queue_init(&migf->leases, 1, 0);
 	migf->generation = atomic64_inc_return(&gim_mig_generation);
 	migf->is_target = is_target;
 	migf->save_final = final;
@@ -1433,7 +1483,7 @@ static void gim_mig_do_finish_copy(struct gim_mig_vf_ctx *vf_ctx)
 	mutex_lock(&migf->lock);
 	WRITE_ONCE(migf->closing, true);
 	WRITE_ONCE(migf->enabled, false);
-	memset(&migf->lease, 0, sizeof(migf->lease));
+	gim_mig_queue_init(&migf->leases, 1, 0);
 	mutex_unlock(&migf->lock);
 	wake_up_all(&migf->io_wq);
 	wake_up_all(&migf->ring.copy_thread_wq);
@@ -1486,7 +1536,7 @@ static int gim_mig_load_state(struct gim_mig_vf_ctx *vf_ctx)
 	if (!migf || !migf->is_target)
 		return -EINVAL;
 	mutex_lock(&migf->lock);
-	if (migf->lease.token || !gim_mig_stream_complete(&migf->stream))
+	if (migf->leases.count || !gim_mig_stream_complete(&migf->stream))
 		ret = -EINVAL;
 	else
 		migf->input_done = true;
