@@ -241,7 +241,7 @@ source tree. The module build uses the generated build directory.
 ```sh
 gim/dkms/pre-build.sh --with-linux=/path/to/kernel/source --with-linux-obj=/path/to/kernel/build
 make -C /path/to/kernel/build M="$PWD/gim" modules
-make -C gim/tests/migration-shmem all check
+make -C gim/tests/migration-shmem all check abi-check
 make -C gim/tests/migration-shmem sanitize
 ```
 
@@ -255,9 +255,83 @@ completion orders of a fragmented frame and 80 randomized source/destination
 ring simulations. Independent absolute byte counters check wrap-around and
 credit accounting; additional cases cover descriptor exhaustion, a completed
 suffix behind a hole, canceled generations, malformed deferred headers, and
-the single-span queue limit. In environments running the process under ptrace, LeakSanitizer can
-be disabled with `ASAN_OPTIONS=detect_leaks=0`; these tests allocate no heap
-objects.
+the single-span queue limit.
+
+### Concurrent transport simulation
+
+`test-concurrent.c` runs the production queue, span matching, ring arithmetic,
+and fragmented-stream parser with pthreads. Each simulated session has a device
+worker, an ordered acquirer, and four independent transport completion workers.
+Payload accesses happen outside the control mutex; cursors advance only after
+the corresponding transfer completes. Independent absolute byte positions and
+byte-for-byte payload comparison check the modulo ring and publication order.
+Payload bytes mix in the high absolute-position bits so a stale payload at the
+same ring offset is distinguishable across wraps.
+
+The default seed and eight rounds execute 148 modeled sessions, including 50
+cancellations, with lease limits 1, 4 and 64. They cover:
+
+- Random fragment sizes, ring wrap, out-of-order completion and duplicate or
+  wrong-generation acknowledgements during concurrent producer/consumer work.
+- Partial transport failure, cancellation of the whole queue, late completions
+  after cancellation, and a complete new generation after every randomized
+  partial-transfer failure.
+- A deliberately stalled oldest lease with all 63 later entries complete.
+  Both directions exercise saturation, resumed progress, and cancellation while
+  the completed suffix remains pinned behind that hole.
+- Reuse of identical token/offset/length values in a new generation, verifying
+  that every old-generation acknowledgement is rejected.
+
+Workload seeds are reproducible; pthread scheduling varies between runs.
+Failures print the seed, generation, direction, queue limit and assertion.
+Condition waits and a per-session timeout turn stalled progress into a test
+failure. Set `GIM_MIG_SIM_SEED` and `GIM_MIG_SIM_ROUNDS` to reproduce or extend a
+run. Normal and sanitizer binaries use the same production helpers.
+
+The device transfer and session-closing scaffold are test models. These runs
+exercise CPU memory and pthread synchronization, not GPU SDMA, WC memory
+ordering, kernel krefs, VFIO file operations, module removal or AER/sysfs reset.
+The actual driver lifetime and hardware acceptance remain covered by the
+hardware procedures below; no recovery hook is changed by the simulation work.
+
+### Local entry point and ABI checks
+
+The complete software entry point builds the hardware utility without running
+it, runs all helper tests, checks the ABI, then repeats the helper tests under
+ASan and UBSan. It needs an x86 Linux C toolchain with pthread/sanitizer support,
+Linux UAPI headers, GNU make, Bash and binutils; a GPU and kernel build tree are
+not needed.
+
+```sh
+gim/tests/migration-shmem/run-software-tests.sh
+GIM_MIG_SIM_SEED=0x05ac31e7 GIM_MIG_SIM_ROUNDS=8 \
+    gim/tests/migration-shmem/run-software-tests.sh
+```
+
+In environments running the process under ptrace, use
+`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` to disable LeakSanitizer while
+retaining ASan and UBSan. The hosted workflow enables leak detection.
+
+`check-abi.sh` compiles `abi-check.c` separately with `-m32` and `-m64`, asserting
+five structure sizes, 15 field offsets and all eight fixed ioctl encodings.
+It compares the emitted constant tables byte-for-byte and prints the header
+SHA-256. The check is compile-only and needs no 32-bit libc/linker. It validates
+this repository's header; comparing the paired QEMU header is a separate
+integration check.
+
+### Fork CI
+
+`.github/workflows/migration-shmem.yml` runs only in
+`taifuer/MxGPU-Virtualization`. Pushes and pull requests touching the migration
+helpers, ABI, tests or documentation trigger it; manual dispatch is also
+available. Two fixed seeds run the complete local entry point on Ubuntu 24.04.
+
+The workflow uses `contents: read`, disables checkout credential persistence,
+and pins the checkout and artifact actions to commits. It checks out only this
+repository and performs no repository writes. Build/test output is retained as
+an artifact for 14 days, including compiler identification, seeds, simulated
+session counters and ABI results. Hardware tests and kernel-module loading are
+outside this workflow.
 
 ## Hardware ABI selftest
 
