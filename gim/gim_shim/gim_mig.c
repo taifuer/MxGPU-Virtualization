@@ -439,28 +439,23 @@ static int __gim_mig_validate_vf_sched_state(enum amdgv_sched_state current_stat
 			return GIM_MIG_VF_MIGRATION_PROCESSED;
 		else
 			return GIM_MIG_VF_MIGRATION_FAILED;
-		break;
 	case AMDGV_SCHED_SUSPEND:
 		if (new_state == AMDGV_SCHED_SUSPEND)
 			return GIM_MIG_VF_MIGRATION_PROCESSED;
 		else
 			return GIM_MIG_VF_MIGRATION_FAILED;
-		break;
 	case AMDGV_SCHED_AVAIL:
 		if (new_state == AMDGV_SCHED_AVAIL)
 			return GIM_MIG_VF_MIGRATION_SKIPPED;
 		else
 			return GIM_MIG_VF_MIGRATION_FAILED;
-		break;
 	case AMDGV_SCHED_UNAVAL:
 		if (new_state == AMDGV_SCHED_UNAVAL)
 			return GIM_MIG_VF_MIGRATION_SKIPPED;
 		else
 			return GIM_MIG_VF_MIGRATION_FAILED;
-		break;
 	default:
 		return GIM_MIG_VF_MIGRATION_FAILED;
-		break;
 	}
 }
 
@@ -527,7 +522,7 @@ err_exit:
 
 static int gim_mig_update_msg_copy_info(struct gim_mig_file *migf,
 			uint64_t *initial_bytes, uint64_t *dirty_bytes,
-			bool is_dyna, bool is_copy)
+			bool is_dyna)
 {
 	int ret;
 	uint64_t shadow_dirty_fb_len = 0;
@@ -573,14 +568,13 @@ static int gim_mig_update_msg_copy_info(struct gim_mig_file *migf,
 	return 0;
 }
 
-static uint64_t gim_mig_get_remaining_bytes(struct gim_mig_file *migf,
+static void gim_mig_get_remaining_bytes(struct gim_mig_file *migf,
 		uint64_t *initial_bytes, uint64_t *dirty_bytes)
 {
 	uint64_t pending = atomic64_read(&migf->pending_bytes);
 
 	*initial_bytes = min_t(uint64_t, pending, migf->msg.size);
 	*dirty_bytes = pending - *initial_bytes;
-	return pending;
 }
 
 static int gim_mig_io_lock(struct gim_mig_file *migf)
@@ -685,8 +679,6 @@ static int gim_mig_account(struct gim_mig_file *migf, size_t offset, size_t len)
 		gim_mig_fail(migf, ret);
 		return ret;
 	}
-	migf->total_bytes_fd = migf->stream.frame_total;
-	migf->left_bytes_fd = migf->stream.frame_remaining;
 	if (migf->is_target) {
 		/* Drain WC CPU stores before the GPU observes the published span. */
 		wmb();
@@ -817,7 +809,7 @@ static long gim_mig_precopy_ioctl(struct gim_mig_file *migf, unsigned long arg)
 		goto out;
 	mutex_lock(&migf->producer_lock);
 	gim_mig_get_remaining_bytes(migf, &info.initial_bytes, &info.dirty_bytes);
-	ret = gim_mig_update_msg_copy_info(migf, &initial, &dirty, false, false);
+	ret = gim_mig_update_msg_copy_info(migf, &initial, &dirty, false);
 	info.initial_bytes += initial;
 	info.dirty_bytes += dirty;
 	if (!ret && migf->next_copy_mask) {
@@ -1171,71 +1163,51 @@ static ssize_t gim_mig_vf_dirty_fb_copy(struct gim_mig_file *migf, uint64_t gpu_
 {
 	struct gim_mig_vf_ctx *vf_ctx = migf->vf_ctx;
 	struct gim_mig_device *gdev = vf_ctx->gdev;
-	uint64_t bit_next, bit_cur;
-	uint32_t bit_cnt = 0;
-	ssize_t copied_size = 0, left_size = len, sz = 0;
-	unsigned pg_shift = __ffs(GIM_MIG_FB_PAGE_SIZE);
-	uint32_t bits_cnt = left_size >> pg_shift;
+	struct gim_mig_dirty_run run;
+	uint64_t bit_cur, bit_end;
+	size_t copied = 0;
+	int ret;
 
-	while (left_size > 0) {
+	while (copied < len) {
 		bool abort = false;
 
 		if (kthread_should_stop() || READ_ONCE(migf->closing) || READ_ONCE(gdev->dead))
 			return -ECANCELED;
 		if (amdgv_migration_query_abort(gdev->pf_data->adev, vf_ctx->vf_idx, &abort) || abort)
 			return -EIO;
-		bit_cnt = 0;
 		bit_cur = find_next_bit((unsigned long *)migf->msg.bitmap, vf_ctx->fb_bitmap_bits, migf->msg.bit_pos);
+		if (migf->msg.off && bit_cur != migf->msg.bit_pos)
+			return -EINVAL;
 		if (bit_cur >= vf_ctx->fb_bitmap_bits) {
 			*is_done = true;
-			return copied_size;
+			return copied;
 		}
 
-		bit_cnt++;
-		bits_cnt--;
-		bit_next = bit_cur + 1;
-		while (bits_cnt > 0) {
-			bit_next = find_next_bit((unsigned long *)migf->msg.bitmap, vf_ctx->fb_bitmap_bits, bit_next);
-			if (bit_next >= vf_ctx->fb_bitmap_bits)
-				break;
-
-			if (bit_next == (bit_cur + bit_cnt) &&
-			    ((bit_cnt + 1) << pg_shift) < left_size) {
-				bit_cnt++;
-				bit_next++;
-				bits_cnt--;
-				continue;
-			}
-			break;
-		}
-
-		sz = bit_cnt << pg_shift;
-		sz = min_t(ssize_t, left_size, sz);
+		/* Bound the bitmap scan by this contiguous ring window, including a partial page. */
+		bit_end = min_t(uint64_t, vf_ctx->fb_bitmap_bits, bit_cur +
+			DIV_ROUND_UP((uint64_t)migf->msg.off + len - copied, GIM_MIG_FB_PAGE_SIZE));
+		bit_end = find_next_zero_bit((unsigned long *)migf->msg.bitmap, bit_end, bit_cur);
+		ret = gim_mig_dirty_run_plan(bit_cur, bit_end, GIM_MIG_FB_PAGE_SIZE,
+					     migf->msg.off, len - copied, &run);
+		if (ret)
+			return ret;
 
 		if (amdgv_vf_fb_copy(gdev->pf_data->adev, vf_ctx->vf_idx,
-				     (bit_cur << pg_shift) + migf->msg.off,
-				     sz, gpu_addr + copied_size, migf->is_target, NULL)) {
+				     run.fb_offset, run.length, gpu_addr + copied, migf->is_target, NULL)) {
 			gim_put_error(AMDGV_LOG_DRIVER_MIGRATION_IMPORT_FAIL, 0);
 			amdgv_migration_set_abort(gdev->pf_data->adev, vf_ctx->vf_idx);
 			return -EFAULT;
 		}
 
-		bit_cnt = (migf->msg.off + sz) >> pg_shift;
-		migf->msg.off = (migf->msg.off + sz) & ((1 << pg_shift) - 1);
-		bitmap_clear((unsigned long *)migf->msg.bitmap, bit_cur, bit_cnt);
-		migf->msg.bit_pos = bit_cur + bit_cnt;
-
-		left_size -= sz;
-		copied_size += sz;
-
-		bit_cur = find_next_bit((unsigned long *)migf->msg.bitmap, vf_ctx->fb_bitmap_bits, migf->msg.bit_pos);
-		if (bit_cur >= vf_ctx->fb_bitmap_bits) {
-			*is_done = true;
-			return copied_size;
-		}
+		bitmap_clear((unsigned long *)migf->msg.bitmap, bit_cur, run.next_bit - bit_cur);
+		migf->msg.bit_pos = run.next_bit;
+		migf->msg.off = run.next_offset;
+		copied += run.length;
 	}
 
-	return copied_size;
+	*is_done = find_next_bit((unsigned long *)migf->msg.bitmap,
+		vf_ctx->fb_bitmap_bits, migf->msg.bit_pos) >= vf_ctx->fb_bitmap_bits;
+	return copied;
 }
 
 /*copy the data from migf->msg to ring buffer on source, or vice versa*/
@@ -1452,7 +1424,7 @@ static int gim_mig_setup_copy(struct gim_mig_vf_ctx *vf_ctx, bool is_target, boo
 		goto fail;
 	migf->enabled = true;
 	if (!is_target) {
-		ret = gim_mig_update_msg_copy_info(migf, NULL, NULL, final, true);
+		ret = gim_mig_update_msg_copy_info(migf, NULL, NULL, final);
 		if (ret)
 			goto fail;
 	}
@@ -1506,7 +1478,7 @@ static void gim_mig_finish_copy(struct gim_mig_vf_ctx *vf_ctx)
 	vf_ctx->target_resume_pending = false;
 }
 
-static int gim_mig_stop_copy_device(struct gim_mig_vf_ctx *vf_ctx, enum vfio_device_mig_state state)
+static int gim_mig_stop_copy_device(struct gim_mig_vf_ctx *vf_ctx)
 {
 	struct gim_mig_file *migf = vf_ctx->migf;
 	int ret;
@@ -1514,7 +1486,7 @@ static int gim_mig_stop_copy_device(struct gim_mig_vf_ctx *vf_ctx, enum vfio_dev
 	if (!migf || migf->is_target || READ_ONCE(migf->error))
 		return -EINVAL;
 	mutex_lock(&migf->producer_lock);
-	ret = gim_mig_update_msg_copy_info(migf, NULL, NULL, true, true);
+	ret = gim_mig_update_msg_copy_info(migf, NULL, NULL, true);
 	if (!ret) {
 		WRITE_ONCE(migf->save_final, true);
 		WRITE_ONCE(migf->ring.state, GIM_MIG_THREAD_RUNNING);
@@ -1643,7 +1615,7 @@ static struct file *gim_mig_handle_state_pre_copy(struct gim_mig_vf_ctx *vf_ctx,
 		ret = gim_mig_stop_device(vf_ctx);
 		if (ret)
 			return ERR_PTR(-EBUSY);
-		ret = gim_mig_stop_copy_device(vf_ctx, new_state);
+		ret = gim_mig_stop_copy_device(vf_ctx);
 		if (ret)
 			return ERR_PTR(-EBUSY);
 		return 0;
@@ -1731,7 +1703,7 @@ static struct file *gim_mig_handle_state_pre_copy_p2p(struct gim_mig_vf_ctx *vf_
 		ret = gim_mig_stop_device(vf_ctx);
 		if (ret)
 			return ERR_PTR(-EBUSY);
-		ret = gim_mig_stop_copy_device(vf_ctx, new_state);
+		ret = gim_mig_stop_copy_device(vf_ctx);
 		if (ret)
 			return ERR_PTR(-EBUSY);
 		return 0;
@@ -1789,7 +1761,6 @@ static struct file *gim_mig_set_device_state(struct gim_mig_vf_ctx *vf_ctx,
 	default:
 		return ERR_PTR(-EINVAL);
 	}
-	return NULL;
 }
 
 static const char *vfio_mig_state_name(enum vfio_device_mig_state state)

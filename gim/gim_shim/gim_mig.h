@@ -77,8 +77,6 @@ struct gim_mig_file {
 	bool enabled;
 	uint64_t seq; // current sequence number of the data package/msg
 	bool is_target; // false: on source, true: on target
-	uint64_t total_bytes_fd; // how many bytes need to be copied in one loop, fd level
-	ssize_t left_bytes_fd; // how many bytes left to be copied to/from ringbuffer in one loop, fd level
 	uint64_t copied_size_thread; // how many bytes have been copied to/from ringbuffer, thread level
 	uint32_t next_copy_mask; // mask indicating which section to copy
 	uint32_t copied_mask; // mask indicating which section has been copied
@@ -112,7 +110,6 @@ struct gim_mig_file {
 		uint32_t size; // size of the ring buffer
 		void *va_ptr; // virtual address of the ring buffer
 		uint64_t gpu_addr; // GPU address of the ring buffer
-		bool enabled;
 		struct oss_dma_mem_info *buf; // handle to the ring buffer
 	} ring; // buffer ring to copy data
 };

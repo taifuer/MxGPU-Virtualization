@@ -231,6 +231,10 @@ libgv migration state.
 
 ## Build and software tests
 
+The [pre-copy dirty-run planner](migration-precopy-runs.md) documents contiguous
+range selection, partial-page boundaries, its production helper integration,
+and the independent byte-reference tests.
+
 Use the repository's normal DKMS preparation step and the selected kernel build
 directory. The development build was checked against Linux 6.12.118 headers with
 the existing `-Werror` build flags, including module linking and BTF generation.
@@ -256,6 +260,11 @@ ring simulations. Independent absolute byte counters check wrap-around and
 credit accounting; additional cases cover descriptor exhaustion, a completed
 suffix behind a hole, canceled generations, malformed deferred headers, and
 the single-span queue limit.
+
+`test-dirty-runs.c` verifies the production framebuffer run planner against an
+independent byte reference, including exact-fill ranges, partial pages, clean
+gaps, ring wrap, exhaustive small bitmaps and 10,000 randomized cases per seed.
+Its design and validation results are in the planner document above.
 
 ### Concurrent transport simulation
 

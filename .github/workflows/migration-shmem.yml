@@ -7,14 +7,14 @@ on:
       - 'gim/inc/gim_mig_shmem.h'
       - 'gim/gim_shim/gim_mig*'
       - 'gim/tests/migration-shmem/**'
-      - 'gim/docs/development/migration-shmem.md'
+      - 'gim/docs/development/migration-*.md'
       - '.github/workflows/migration-shmem.yml'
   pull_request:
     paths:
       - 'gim/inc/gim_mig_shmem.h'
       - 'gim/gim_shim/gim_mig*'
       - 'gim/tests/migration-shmem/**'
-      - 'gim/docs/development/migration-shmem.md'
+      - 'gim/docs/development/migration-*.md'
       - '.github/workflows/migration-shmem.yml'
   workflow_dispatch:
 

@@ -90,4 +90,29 @@ static inline size_t gim_mig_ring_writable(size_t read, size_t write,
 {
 	return (size + read - write - gap) & (size - 1);
 }
+
+struct gim_mig_dirty_run {
+	__u64 fb_offset;
+	__u64 next_bit;
+	size_t length;
+	__u32 next_offset;
+};
+
+/* [first, end) contains only dirty pages. Commit the cursor after DMA succeeds. */
+static inline int gim_mig_dirty_run_plan(__u64 first, __u64 end,
+		__u32 page_size, __u32 offset, size_t window, struct gim_mig_dirty_run *run)
+{
+	__u64 bytes, advance;
+
+	if (!page_size || (page_size & (page_size - 1)) || offset >= page_size ||
+	    !window || first >= end || end > ~(__u64)0 / page_size)
+		return -EINVAL;
+	bytes = (end - first) * page_size - offset;
+	run->fb_offset = first * page_size + offset;
+	run->length = bytes < window ? bytes : window;
+	advance = offset + (__u64)run->length;
+	run->next_bit = first + advance / page_size;
+	run->next_offset = advance & (page_size - 1);
+	return 0;
+}
 #endif
